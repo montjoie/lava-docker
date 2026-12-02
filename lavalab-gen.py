@@ -8,6 +8,7 @@ import re
 import string
 import socket
 import shutil
+from urllib.parse import urlparse
 
 # Defaults
 boards_yaml = "boards.yaml"
@@ -102,6 +103,12 @@ def main():
     fp = open(boards_yaml, "r")
     workers = yaml.safe_load(fp)
     fp.close()
+
+    # Django >= 4 requires a scheme in CSRF_TRUSTED_ORIGINS, check it before generating anything
+    for master in workers.get("masters", []):
+        if "http_fqdn" in master and not re.match(r'^https?://', str(master["http_fqdn"])):
+            print("ERROR: master %s: http_fqdn '%s' must start with http:// or https:// (needed by Django > 4 CSRF_TRUSTED_ORIGINS)" % (master.get("name"), master["http_fqdn"]))
+            sys.exit(1)
 
     os.mkdir(outputdir)
 
@@ -229,7 +236,8 @@ def main():
             session_cookie_secure = "false"
         if "http_fqdn" in worker:
             lava_http_fqdn = worker["http_fqdn"]
-            allowed_hosts_list.append('"%s"' % lava_http_fqdn)
+            # ALLOWED_HOSTS wants a bare host, without scheme/port
+            allowed_hosts_list.append('"%s"' % urlparse(lava_http_fqdn).hostname)
         else:
             lava_http_fqdn = "http://127.0.0.1"
         allowed_hosts_list.append('"%s"' % name)

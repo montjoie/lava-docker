@@ -226,6 +226,7 @@ masters:
                                 This is not recommanded
     pg_lava_password:		The postgresql LAVA server password to set
     http_fqdn:			The FQDN used to access the LAVA web interface. This is necessary if you use https otherwise you will issue CSRF errors.
+				Must start with http:// or https:// (required by Django > 4 CSRF_TRUSTED_ORIGINS), ex: https://lava.example.com
     healthcheck_url:		Hack healthchecks hosting URL. See hosting healthchecks below
     build_args:
       - line1			A list of line to set docker build-time variables
