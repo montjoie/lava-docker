@@ -1,0 +1,6 @@
+LAVA_MASTER_URI=http://admin:longrandomtokenadmin@lava.tailnet.example.com:80/RPC2
+LAVA_MASTER_URL=http://lava.tailnet.example.com:80
+LAVA_MASTER_USER=admin
+LAVA_MASTER_BASEURI=http://lava.tailnet.example.com:80/RPC2
+LAVA_MASTER_TOKEN=longrandomtokenadmin
+LAVA_JOBLIMIT=0

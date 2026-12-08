@@ -1,0 +1,10 @@
+{
+  "TCP": {
+    "80": {
+      "TCPForward": "mastertailscale:80"
+    },
+    "3079": {
+      "TCPForward": "mastertailscale:3079"
+    }
+  }
+}

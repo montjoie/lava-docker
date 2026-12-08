@@ -21,3 +21,20 @@ tests:
     boardyaml: boards-ci.yaml
     buildit: local/docker-compose.yml
     tests:
+  tailscale:
+    comment: verify tailscale/headscale sidecar for master and slave
+    directory: tailscale
+    boardyaml: boards-tailscale.yml
+    tests:
+      - directory: local/tailscale-mastertailscale
+        exists: True
+      - filecompare: local/tailscale-mastertailscale/serve.json
+        base: serve.json
+      - filecompare: local/tailscale-mastertailscale/authkey.env
+        base: authkey.env
+      - directory: remotehost/tailscale-lab-slave-remote
+        exists: True
+      - filecompare: remotehost/tailscale-lab-slave-remote/authkey.env
+        base: authkey-worker.env
+      - filecompare: remotehost/lab-slave-remote/setupenv
+        base: setupenv-worker

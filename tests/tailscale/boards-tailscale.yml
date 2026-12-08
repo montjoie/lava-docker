@@ -1,0 +1,31 @@
+---
+masters:
+  - name: mastertailscale
+    host: local
+    lava-coordinator: true
+    persistent_db: true
+    tailscale:
+      login_server: https://headscale.example.com
+      authkey: fakepreauthkey
+      hostname: lava
+      base_domain: tailnet.example.com
+      extra_args: "--advertise-tags=tag:lava"
+    users:
+      - name: admin
+        token: longrandomtokenadmin
+        password: admin
+        superuser: true
+        staff: true
+slaves:
+  - name: lab-slave-0
+    host: local
+    remote_master: mastertailscale
+    remote_user: admin
+  - name: lab-slave-remote
+    host: remotehost
+    remote_master: mastertailscale
+    remote_user: admin
+    tailscale:
+      login_server: https://headscale.example.com
+      authkey: fakepreauthkeyworker
+      extra_args: "--advertise-tags=tag:lava-worker"

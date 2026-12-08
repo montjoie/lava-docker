@@ -2,6 +2,7 @@
 #
 from __future__ import print_function
 import os, sys, time
+import json
 import subprocess
 import yaml
 import re
@@ -96,6 +97,141 @@ def dockcomp_add_cap(dockcomp, worker_name, cap):
             dockcomp["services"][worker_name]["cap_add"] = []
     dockcomp["services"][worker_name]["cap_add"].append(cap)
 
+tailscale_default_image = "tailscale/tailscale:v1.104.7"
+# tailscale MagicDNS resolver, reachable once tailscale0 is up in the netns
+tailscale_dns = "100.100.100.100"
+
+# Return the hostnames a master can be reached with on the tailnet.
+def tailscale_master_hosts(master):
+    ts = master["tailscale"]
+    ts_hostname = ts.get("hostname", master["name"].lower())
+    ts_hosts = [ ts_hostname ]
+    if "base_domain" in ts:
+        ts_hosts.append("%s.%s" % (ts_hostname, ts["base_domain"]))
+    return ts_hosts
+
+# Common part of the master and slave tailscale sidecars:
+# check keywords, write the authkey out of docker-compose.yml, create the state volume.
+# Return the (incomplete) service and its directory.
+def dockcomp_new_tailscale(dockcomp, hostdir, name, ts, keywords_tailscale):
+    for keyword in ts:
+        if not keyword in keywords_tailscale:
+            print("WARNING: unknown tailscale keyword %s" % keyword)
+    if "authkey" not in ts:
+        print("ERROR: %s: tailscale needs an authkey" % name)
+        sys.exit(1)
+    ts_hostname = ts.get("hostname", name)
+    ts_name = "tailscale-%s" % name
+    tsdir = "%s/%s" % (hostdir, ts_name)
+    os.mkdir(tsdir)
+    # keep the authkey out of docker-compose.yml
+    fd = os.open("%s/authkey.env" % tsdir, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write("TS_AUTHKEY=%s\n" % ts["authkey"])
+    svc = {}
+    svc["image"] = ts.get("image", tailscale_default_image)
+    svc["restart"] = 'unless-stopped'
+    svc["env_file"] = [ "%s/authkey.env" % ts_name ]
+    svc["environment"] = {
+        "TS_HOSTNAME": ts_hostname,
+        "TS_STATE_DIR": "/var/lib/tailscale",
+        # only use the authkey for the first registration, then reuse the
+        # state volume: a single-use/expired key would fail on each restart
+        "TS_AUTH_ONCE": "true",
+    }
+    state_volume = "tsstate_%s" % name
+    svc["volumes"] = [ "%s:/var/lib/tailscale" % state_volume ]
+    dockcomp["services"][ts_name] = svc
+    if "volumes" not in dockcomp:
+        dockcomp["volumes"] = {}
+    dockcomp["volumes"][state_volume] = {}
+    return svc, ts_name
+
+def tailscale_extra_args(ts, extra_args):
+    if "login_server" in ts:
+        extra_args.append("--login-server=%s" % ts["login_server"])
+    if "extra_args" in ts:
+        extra_args.append(ts["extra_args"])
+    return " ".join(extra_args)
+
+# Write a serve.json forwarding raw TCP ports to target on the compose network
+def tailscale_write_serve(hostdir, ts_name, target, ports):
+    serve = { "TCP": {} }
+    for port in ports:
+        serve["TCP"][str(port)] = { "TCPForward": "%s:%s" % (target, port) }
+    with open("%s/%s/serve.json" % (hostdir, ts_name), 'w') as f:
+        json.dump(serve, f, indent=2)
+        f.write("\n")
+
+# Add a tailscale sidecar on the master compose network.
+# It joins the tailnet (tailscale or headscale via login_server) and forwards
+# raw TCP ports to the master, so it does not need HTTPS/serve capabilities
+# from the control server.
+# Return the hostnames the master can be reached with on the tailnet.
+def dockcomp_add_tailscale_master(dockcomp, hostdir, name, master):
+    ts = master["tailscale"]
+    keywords_tailscale = [ "authkey", "base_domain", "extra_args", "hostname", "image", "login_server", "ports" ]
+    svc, ts_name = dockcomp_new_tailscale(dockcomp, hostdir, name, ts, keywords_tailscale)
+    if "ports" in ts:
+        ts_ports = ts["ports"]
+    else:
+        ts_ports = [ 80 ]
+        if master.get("lava-coordinator"):
+            ts_ports.append(3079)
+    # master listen on 80 in its container, whatever webinterface_port is
+    tailscale_write_serve(hostdir, ts_name, name, ts_ports)
+    svc["hostname"] = svc["environment"]["TS_HOSTNAME"]
+    svc["depends_on"] = [ name ]
+    svc["environment"]["TS_USERSPACE"] = "true"
+    svc["environment"]["TS_SERVE_CONFIG"] = "/config/serve.json"
+    extra_args = tailscale_extra_args(ts, [])
+    if extra_args:
+        svc["environment"]["TS_EXTRA_ARGS"] = extra_args
+    svc["volumes"].append("./%s:/config:ro" % ts_name)
+    return tailscale_master_hosts(master)
+
+# Add a tailscale sidecar sharing the network namespace of a slave.
+# A worker needs to reach the master (RPC2, lava-coordinator raw socket), which
+# userspace networking cannot provide transparently, so tailscale runs in kernel
+# mode and its tailscale0 interface is directly usable by the worker.
+def dockcomp_add_tailscale_slave(dockcomp, hostdir, name, slave):
+    ts = slave["tailscale"]
+    keywords_tailscale = [ "authkey", "dns", "extra_args", "hostname", "image", "login_server", "ports" ]
+    svc, ts_name = dockcomp_new_tailscale(dockcomp, hostdir, name, ts, keywords_tailscale)
+    # recreating the worker gives a new netns, the sidecar must follow it
+    svc["network_mode"] = "service:%s" % name
+    svc["depends_on"] = { name: { "condition": "service_started", "restart": True } }
+    svc["devices"] = [ "/dev/net/tun:/dev/net/tun" ]
+    svc["cap_add"] = [ "NET_ADMIN" ]
+    svc["environment"]["TS_USERSPACE"] = "false"
+    # MagicDNS would only change the resolv.conf of the sidecar, the worker uses 100.100.100.100 instead
+    svc["environment"]["TS_EXTRA_ARGS"] = tailscale_extra_args(ts, [ "--accept-dns=false" ])
+    if "ports" in ts:
+        # the sidecar share the netns of the worker
+        tailscale_write_serve(hostdir, ts_name, "127.0.0.1", ts["ports"])
+        svc["environment"]["TS_SERVE_CONFIG"] = "/config/serve.json"
+        svc["volumes"].append("./%s:/config:ro" % ts_name)
+    # opt-in: use the tailscale resolver for tailnet names.
+    # With --accept-dns=false it has no upstream and answers SERVFAIL for other names,
+    # resolvers given in dns are added after it (glibc and docker try the next one on SERVFAIL).
+    # The sidecar shares the resolv.conf of the worker, without fallback it cannot
+    # resolve login_server before being logged in.
+    ts_dns = ts.get("dns", False)
+    if ts_dns and "dns" in slave:
+        print("WARNING: %s: dns is set on the slave, tailscale dns is ignored" % name)
+    elif ts_dns:
+        fallback = []
+        if isinstance(ts_dns, list):
+            fallback = ts_dns
+        elif isinstance(ts_dns, str):
+            fallback = [ ts_dns ]
+        elif ts_dns is not True:
+            print("ERROR: %s: tailscale dns must be true, a resolver or a list of resolvers" % name)
+            sys.exit(1)
+        if not fallback:
+            print("WARNING: %s: tailscale dns without fallback resolver, only tailnet names will resolve" % name)
+        dockcomp["services"][name]["dns"] = [ tailscale_dns ] + [ str(r) for r in fallback ]
+
 def usage():
     print("%s [boardsfile.yaml]" % sys.argv[0])
 
@@ -128,7 +264,7 @@ def main():
             "name",
             "persistent_db", "pg_lava_password",
             "slaveenv", "smtp",
-            "tokens", "type",
+            "tailscale", "tokens", "type",
             "users",
             "version",
             "webadmin_https", "webinterface_port", "write_dot_env",
@@ -218,6 +354,9 @@ def main():
         if "gunicorn_workers" in worker:
             dockcomp["services"][name]["environment"] = {}
             dockcomp["services"][name]["environment"]["GUNICORN_WORKERS"] = worker["gunicorn_workers"]
+        ts_hosts = []
+        if "tailscale" in master:
+            ts_hosts = dockcomp_add_tailscale_master(dockcomp, hostdir, name, master)
 
         with open(dockcomposeymlpath, 'w') as f:
             yaml.dump(dockcomp, f)
@@ -238,9 +377,14 @@ def main():
             lava_http_fqdn = worker["http_fqdn"]
             # ALLOWED_HOSTS wants a bare host, without scheme/port
             allowed_hosts_list.append('"%s"' % urlparse(lava_http_fqdn).hostname)
+        elif len(ts_hosts) > 1:
+            # reachable as http://<hostname>.<base_domain> over the tailnet
+            lava_http_fqdn = "http://%s" % ts_hosts[-1]
         else:
             lava_http_fqdn = "http://127.0.0.1"
         allowed_hosts_list.append('"%s"' % name)
+        for ts_host in ts_hosts:
+            allowed_hosts_list.append('"%s"' % ts_host)
         if "allowed_hosts" in worker:
             for allow_host in worker["allowed_hosts"]:
                 allowed_hosts_list.append('"%s"' % allow_host)
@@ -446,7 +590,7 @@ def main():
             "loglevel", "lava-coordinator", "lava_worker_token",
             "name",
             "raw_devices", "remote_user", "remote_master", "remote_address", "remote_rpc_port", "remote_proto", "remote_user_token",
-            "tags",
+            "tags", "tailscale",
             "use_docker", "use_nfs", "use_nbd", "use_overlay_server", "use_tftp", "use_tap",
             "version",
         ]
@@ -495,6 +639,11 @@ def main():
             if not isinstance(dns, list):
                 dns = [dns]
             dockcomp["services"][name]["dns"] = dns
+        if "tailscale" in slave:
+            for fm in workers.get("masters", []):
+                if fm["name"].lower() == slave.get("remote_master", "lava-master").lower() and fm.get("host", "local") == host:
+                    print("WARNING: slave %s: tailscale is not needed to reach master %s on the same host" % (name, fm["name"]))
+            dockcomp_add_tailscale_slave(dockcomp, hostdir, name, slave)
         # insert here remote
 
         shutil.copytree("lava-slave", workerdir)
@@ -526,6 +675,11 @@ def main():
             remote_master = worker["remote_master"]
         if not "remote_address" in worker:
             remote_address = remote_master
+            # a slave on the tailnet reach a tailscale-enabled master by its tailnet name
+            if "tailscale" in worker:
+                for fm in workers.get("masters", []):
+                    if fm["name"].lower() == remote_master.lower() and "tailscale" in fm:
+                        remote_address = tailscale_master_hosts(fm)[-1]
         else:
             remote_address = worker["remote_address"]
         if not "remote_rpc_port" in worker:

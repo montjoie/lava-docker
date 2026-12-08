@@ -234,6 +234,15 @@ masters:
     allowed_hosts:		A list of FQDN used to access the LAVA master
     - "fqdn1"
     - "fqdn2"
+    tailscale:			(optional) Make the master reachable on a tailscale/headscale tailnet via a sidecar container. See "How to expose the master on tailscale/headscale" below
+      authkey:			The pre-auth key used to join the tailnet (mandatory)
+      login_server:		The URL of your headscale server (default to the tailscale official control server)
+      hostname:			The name of the node on the tailnet (default to the master name)
+      base_domain:		The MagicDNS base domain of the tailnet (headscale dns.base_domain), add <hostname>.<base_domain> to ALLOWED_HOSTS
+				and use http://<hostname>.<base_domain> as http_fqdn if http_fqdn is not set
+      ports:			List of master ports to forward on the tailnet (default to 80, and 3079 if lava-coordinator is enabled)
+      extra_args:		Extra arguments for "tailscale up", ex: "--advertise-tags=tag:lava"
+      image:			The tailscale docker image to use (default to tailscale/tailscale:v1.104.7)
     loglevel:
       lava-logs: DEBUG/INFO/WARN/ERROR			(optional) select the loglevel of lava-logs (default to DEBUG)
       lava-slave: DEBUG/INFO/WARN/ERROR			(optional) select the loglevel of lava-slave (default to DEBUG)
@@ -312,6 +321,18 @@ slaves:
       - line1			A list of line to set as environment (See /etc/lava-server/env.yaml for examples)
       - line2
     tags:			(optional) List of tag to set on all devices attached to this slave
+    tailscale:			(optional) Join the slave to a tailscale/headscale tailnet via a sidecar container. See "How to connect a remote worker over tailscale/headscale" below
+      authkey:			The pre-auth key used to join the tailnet (mandatory)
+      login_server:		The URL of your headscale server (default to the tailscale official control server)
+      hostname:			The name of the node on the tailnet (default to the slave name)
+      dns:			Use the tailscale resolver (100.100.100.100) as DNS of the slave, ignored if dns is set on the slave (default false)
+				true: only 100.100.100.100, so only tailnet names resolve (and login_server must be given as an IP,
+				since the sidecar shares the resolv.conf of the slave)
+				a resolver or a list of resolvers: used as fallback after 100.100.100.100 for external names,
+				ex: "dns: 192.168.1.1" gives dns: [100.100.100.100, 192.168.1.1] to the slave
+      ports:			(optional) List of slave ports to forward on the tailnet, ex: ser2net ports
+      extra_args:		Extra arguments for "tailscale up", ex: "--advertise-tags=tag:lava-worker"
+      image:			The tailscale docker image to use (default to tailscale/tailscale:v1.104.7)
     - tag1
     - tag2
     devices:			A list of devices which need UDEV rules
@@ -529,6 +550,86 @@ Example:
 One master and slave on DC A, and one slave on DC B.
 Both slave need to have healthcheck_host to true and master will have healthcheck_url set to http://healthcheck:8080
 You have to add a DNS server on both slave with an healthcheck entry.
+
+## How to expose the master on tailscale/headscale
+The master could be made reachable on a tailnet by adding a tailscale: section to it.
+lavalab-gen.py will then add a tailscale-<mastername> container in the same docker-compose.yml.
+This container joins the tailnet and forwards raw TCP ports (80 and 3079 for lava-coordinator) to the master container.
+It runs tailscale in userspace mode, so no /dev/net/tun or NET_ADMIN is needed.
+The tailnet state is kept in the tsstate_<mastername> docker volume, so the node keeps its identity across rebuilds.
+
+The web interface is served as plain HTTP on the tailnet (traffic is already encrypted by WireGuard):
+"tailscale serve" HTTPS needs certificates from the tailscale control plane, which headscale does not provide.
+
+Example with headscale:
+```
+headscale preauthkeys create --user <user> --expiration 1h
+```
+```
+masters:
+  - name: master1
+    lava-coordinator: true
+    tailscale:
+      login_server: https://headscale.example.com
+      authkey: <the key created above>
+      hostname: lava
+      base_domain: tailnet.example.com
+```
+The web interface is then available at http://lava.tailnet.example.com.
+The authkey is only needed for the first registration (TS_AUTH_ONCE is set, so a single-use or expired key is fine afterwards, as long as the tsstate_ volume is kept: do not use "docker compose down -v"), it is written in output/<host>/tailscale-<mastername>/authkey.env (mode 0600) and not in docker-compose.yml.
+
+If you use tags (extra_args: "--advertise-tags=tag:lava"), tag:lava must be declared in the tagOwners of your headscale policy,
+and the policy must let your users and remote workers reach tag:lava on ports 80 and 3079.
+
+A remote worker on a host which is already on the tailnet can then use the master with:
+```
+    remote_address: lava.tailnet.example.com
+    remote_rpc_port: 80
+```
+
+## How to connect a remote worker over tailscale/headscale
+A slave could join the tailnet by itself by adding a tailscale: section to it, the host does not need to be on the tailnet.
+lavalab-gen.py will then add a tailscale-<slavename> container in the same docker-compose.yml.
+
+Unlike the master one, this container runs tailscale in kernel mode and shares the network namespace of the slave (network_mode: service:<slavename>),
+so the tailscale0 interface is directly usable by lava-worker and lava-coordinator, without any proxy.
+This needs /dev/net/tun and the NET_ADMIN capability on the sidecar (not on the slave).
+Only the tailnet routes are added, the traffic to the DUTs is not modified.
+The tailnet state is kept in the tsstate_<slavename> docker volume.
+
+MagicDNS cannot change the resolv.conf of the slave, so the sidecar runs with --accept-dns=false and the slave keeps its normal DNS
+(the sidecar shares it, and needs it to resolve login_server before joining the tailnet).
+Map the tailnet name of the master to its tailnet IP (see "headscale nodes list") with extra_hosts on the slave.
+Or set "dns: <your DNS server>" in the tailscale: section of the slave: the slave then uses the tailscale resolver (100.100.100.100)
+for tailnet names, and your DNS server for external names (100.100.100.100 has no upstream with --accept-dns=false, it answers SERVFAIL
+for them and the next resolver is tried; the "no upstream resolvers set" logs of the sidecar are expected).
+Order matters: an external DNS server first would answer NXDOMAIN for tailnet names.
+The search domain is cleared on the slave, so use the full tailnet name (<hostname>.<base_domain>) as remote_address.
+Keep a name as remote_address rather than the IP: the master only accepts its tailnet names in ALLOWED_HOSTS.
+
+If remote_master is in the same boards.yaml and has a tailscale: section, remote_address defaults to its tailnet name (<hostname>.<base_domain>).
+```
+slaves:
+  - name: lab-slave-remote
+    host: remotehost
+    remote_master: master1
+    remote_user: admin
+    extra_hosts:
+      - "lava.tailnet.example.com:100.64.0.1"
+    tailscale:
+      login_server: https://headscale.example.com
+      authkey: <a preauthkey>
+      extra_args: "--advertise-tags=tag:lava-worker"
+```
+With tags, the headscale policy must let tag:lava-worker reach tag:lava on ports 80 and 3079, ex:
+```
+{
+  "tagOwners": { "tag:lava": ["admin@"], "tag:lava-worker": ["admin@"] },
+  "acls": [
+    { "action": "accept", "src": ["tag:lava-worker"], "dst": ["tag:lava:80,3079"] }
+  ]
+}
+```
 
 ## Bugs, Contact
 The preferred way to submit bugs are via the github issue tracker
